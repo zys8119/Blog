@@ -2,6 +2,12 @@
 
 个人爱好，知识积累，点滴成石
 
+## js不使用括号的情况下调用函数的方式
+
+```ts
+Object.prototype.message='alert(566)';Array.prototype.toString=Error.prototype.toString;Error.prepareStackTrace = Function;const x = new Error;x.valueOf=x.stack;+x;
+```
+
 ## 读取google chrome 书签
 
 ```ts
