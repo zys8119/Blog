@@ -2,6 +2,12 @@
 
 个人爱好，知识积累，点滴成石
 
+## systemctl 服务信息查找
+
+```sh
+systemctl | fzf | awk '{print $1}' | xargs -I {} systemctl cat {}
+```
+
 ## js不使用括号的情况下调用函数的方式
 
 ```ts
