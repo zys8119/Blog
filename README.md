@@ -2,6 +2,12 @@
 
 个人爱好，知识积累，点滴成石
 
+## macOS 获取唯一吗
+
+```sh
+ioreg -rd1 -c IOPlatformExpertDevice | awk -F'"' '/IOPlatformUUID/ {print $4}'
+```
+
 ## systemctl 服务信息查找
 
 ```sh
