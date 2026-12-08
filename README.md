@@ -3,6 +3,126 @@
 个人爱好，知识积累，点滴成石
 
 
+## ssh authorized_keys 自动保存，防止销毁
+
+required_key.pub
+
+```
+mkdir -p /root/.ssh
+chmod 700 /root/.ssh
+
+cat > /root/.ssh/required_key.pub <<'EOF'
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA_REPLACE_WITH_YOUR_PUBLIC_KEY server-login
+EOF
+
+chmod 600 /root/.ssh/required_key.pub
+```
+
+```sh 
+
+#!/usr/bin/env bash
+
+set -u
+
+SSH_DIR="${HOME}/.ssh"
+AUTH_FILE="${SSH_DIR}/authorized_keys"
+KEY_FILE="${1:-${SSH_DIR}/required_key.pub}"
+
+log() {
+    echo "[$(date '+%F %T')] $*"
+}
+
+# 检查公钥文件
+if [[ ! -f "$KEY_FILE" ]]; then
+    log "错误：公钥文件不存在：$KEY_FILE"
+    exit 1
+fi
+
+# 提取公钥类型和内容
+read -r KEY_TYPE KEY_DATA _ < "$KEY_FILE"
+
+if [[ -z "${KEY_TYPE:-}" || -z "${KEY_DATA:-}" ]]; then
+    log "错误：公钥格式无效"
+    exit 1
+fi
+
+# 创建 SSH 目录及授权文件
+ensure_file() {
+    if [[ ! -d "$SSH_DIR" ]]; then
+        mkdir -p "$SSH_DIR"
+        log "创建目录：$SSH_DIR"
+    fi
+
+    chmod 700 "$SSH_DIR"
+
+    if [[ ! -f "$AUTH_FILE" ]]; then
+        touch "$AUTH_FILE"
+        log "创建文件：$AUTH_FILE"
+    fi
+
+    chmod 600 "$AUTH_FILE"
+}
+
+# 检查指定公钥是否存在
+key_exists() {
+    awk -v type="$KEY_TYPE" -v data="$KEY_DATA" '
+        $1 == type && $2 == data {
+            found = 1
+        }
+        END {
+            exit !found
+        }
+    ' "$AUTH_FILE"
+}
+
+# 检查并修复公钥
+check_key() {
+    ensure_file
+
+    if key_exists; then
+        log "公钥正常，无需处理"
+    else
+        log "未发现指定公钥，正在追加..."
+
+        printf '%s\n' "$(cat "$KEY_FILE")" >> "$AUTH_FILE"
+
+        chmod 600 "$AUTH_FILE"
+
+        if key_exists; then
+            log "公钥追加成功"
+        else
+            log "错误：公钥追加失败"
+        fi
+    fi
+}
+
+log "SSH 公钥监听启动"
+log "监听文件：$AUTH_FILE"
+log "保护公钥：$KEY_FILE"
+
+# 启动时先检查一次
+check_key
+
+# 持续监听
+while true; do
+    if command -v inotifywait >/dev/null 2>&1; then
+        # 监听 .ssh 目录，而不是文件本身
+        # 这样 authorized_keys 被删除或替换后仍能继续监听
+        inotifywait -q \
+            -e create,modify,delete,moved_to,moved_from,attrib \
+            "$SSH_DIR" >/dev/null 2>&1
+
+        check_key
+    else
+        # 没有 inotify-tools 时，每 5 秒检查一次
+        sleep 5
+        check_key
+    fi
+done
+
+```
+
+
 ## 清理 ~/.bash_history 指定行 历史记录
 
 ```
