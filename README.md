@@ -2,6 +2,15 @@
 
 个人爱好，知识积累，点滴成石
 
+
+## 清理 ~/.bash_history 指定行 历史记录
+
+```
+sed -i '19,$d' ~/.bash_history
+history -c
+history -r
+```
+
 ## vscode 指定 dart版本，flutter
 
 .vacode/settings.json
