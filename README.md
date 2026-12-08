@@ -2,6 +2,47 @@
 
 个人爱好，知识积累，点滴成石
 
+## vscode 指定 dart版本，flutter
+
+.vacode/settings.json
+
+```json
+{
+  "java.configuration.updateBuildConfiguration": "automatic",
+  "dart.flutterSdkPath": ".fvm/versions/3.24.5"
+}
+```
+
+android/gradle.properties
+
+```
+org.gradle.jvmargs = -Xmx2048M -Dkotlin.daemon.jvm.options\="-Xmx2048M" --add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED
+android.useAndroidX=true
+android.enableJetifier=true
+android.enableR8=true
+# This builtInKotlin flag was added automatically by Flutter migrator
+android.builtInKotlin=false
+# This newDsl flag was added automatically by Flutter migrator
+android.newDsl=false
+```
+
+/ios/Flutter/ephemeral/flutter_native_integration.env
+
+```env
+FLUTTER_ROOT=/opt/homebrew/share/flutter
+FLUTTER_APPLICATION_PATH=/Users/zhangyunshan/work/paperlessApp
+FLUTTER_FRAMEWORK_SWIFT_PACKAGE_PATH=/Users/zhangyunshan/work/paperlessApp/ios/Flutter/ephemeral/Packages/.packages/FlutterFramework
+COCOAPODS_PARALLEL_CODE_SIGN=true
+FLUTTER_TARGET=lib/main.dart
+FLUTTER_BUILD_DIR=build
+FLUTTER_BUILD_NAME=4.0.7
+FLUTTER_BUILD_NUMBER=35
+DART_OBFUSCATION=false
+TRACK_WIDGET_CREATION=true
+TREE_SHAKE_ICONS=false
+PACKAGE_CONFIG=.dart_tool/package_config.json
+```
+
 ## macOS 获取唯一吗
 
 ```sh
