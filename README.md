@@ -43,6 +43,17 @@ TREE_SHAKE_ICONS=false
 PACKAGE_CONFIG=.dart_tool/package_config.json
 ```
 
+/pubspec.yaml 添加
+
+```
+assets:
+    - assets/
+    - assets/images/
+    - assets/icon/
+    - assets/asr/model-zh-en/
+```
+
+
 ## macOS 获取唯一吗
 
 ```sh
