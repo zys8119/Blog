@@ -56,6 +56,9 @@ RETRY="${RETRY:-3}"
 POST_CONNECT_CMD="${POST_CONNECT_CMD:-echo hello word}"
 POST_CONNECT_SCRIPT="${POST_CONNECT_SCRIPT:-}"
 
+# 补全注册的命令名；留空则取脚本自身文件名（移动/改名后自动适配）
+PROG_NAME="${PROG_NAME:-}"
+
 is_true() {
     case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
         true|1|yes|on) return 0 ;;
@@ -88,6 +91,7 @@ usage() {
   -c, --cmd <cmd>                连接成功后远端执行的命令
   -s, --script <path>            本地脚本路径（内容发到远端执行），优先于 --cmd
       --completion [bash|zsh]    输出对应 shell 的补全脚本（默认按当前 shell）
+      --name <cmd>               补全注册的命令名（默认取脚本文件名）
   -h, --help                     显示帮助
 
   密码只从环境变量 PASSWORD 读取，例如：
@@ -96,10 +100,15 @@ EOF
 }
 
 print_completion() {
-    case "$1" in
+    local shell="$1"
+    local name="${2:-${0##*/}}"
+    name="${name##*/}"
+    [ -n "$name" ] || name="z.sh"
+
+    case "$shell" in
         zsh)
-            cat <<'ZSH'
-#compdef z.sh
+            cat <<'ZSH' | sed "s|__PROG__|${name}|g"
+#compdef __PROG__
 
 _z_sh() {
     _arguments -s \
@@ -129,12 +138,12 @@ _z_sh() {
 if [ "$funcstack[1]" = "_z_sh" ]; then
     _z_sh "$@"
 else
-    compdef _z_sh z.sh ./z.sh
+    compdef _z_sh __PROG__ ./__PROG__
 fi
 ZSH
             ;;
         bash)
-            cat <<'BASH'
+            cat <<'BASH' | sed "s|__PROG__|${name}|g"
 _z_sh_complete() {
     local cur prev opts
     COMPREPLY=()
@@ -154,7 +163,7 @@ _z_sh_complete() {
         COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
     fi
 }
-complete -F _z_sh_complete z.sh ./z.sh
+complete -F _z_sh_complete __PROG__ ./__PROG__
 BASH
             ;;
         *)
@@ -175,7 +184,7 @@ while [ $# -gt 0 ]; do
                     *)   _shell=bash ;;
                 esac
             fi
-            print_completion "$_shell" || exit 1
+            print_completion "$_shell" "${PROG_NAME:-${0##*/}}" || exit 1
             exit 0
             ;;
     esac
@@ -189,6 +198,7 @@ while [ $# -gt 0 ]; do
         -H|--host)                  SSH_HOST="$2"; shift 2 ;;
         -P|--port)                  SSH_PORT="$2"; shift 2 ;;
         -i|--key)                   SSH_KEY="$2"; shift 2 ;;
+        --name)                     PROG_NAME="$2"; shift 2 ;;
         -m|--mode)                  FORWARD_MODE="$2"; shift 2 ;;
         -l|--local-port)            LOCAL_PORT="$2"; shift 2 ;;
         --local-host)               LOCAL_TARGET_HOST="$2"; shift 2 ;;
