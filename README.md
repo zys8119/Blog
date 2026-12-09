@@ -9,51 +9,114 @@
 
 #!/bin/bash
 
+# ==================== 基础配置 ====================
+
+SSH_HOST="yonglai_gpu"
+PASSWORD="${PASSWORD}"
+
+# 转发模式：L / R / BOTH / NONE
+FORWARD_MODE="L"
+
+# 本地转发配置
 LOCAL_PORT=8888
-REMOTE_HOST=127.0.0.1
-REMOTE_PORT=7860
-SSH_HOST=yonglai_gpu
+LOCAL_TARGET_HOST="127.0.0.1"
+LOCAL_TARGET_PORT=7860
+
+# 远程转发配置
+REMOTE_PORT=8889
+REMOTE_TARGET_HOST="127.0.0.1"
+REMOTE_TARGET_PORT=7860
+
+# 远程端口检测
+CHECK_REMOTE=true
+CHECK_PORT=7860
+
+# 重试间隔
 RETRY=3
+
+# ==================== SSH 参数 ====================
+
+SSH_OPTIONS=(
+    -o ExitOnForwardFailure=yes
+    -o ServerAliveInterval=15
+    -o ServerAliveCountMax=3
+    -o ConnectTimeout=10
+)
+
+# ==================== 端口检测 ====================
+
+check_remote_port() {
+    sshpass -p "$PASSWORD" ssh \
+        "${SSH_OPTIONS[@]}" \
+        "$SSH_HOST" \
+        "ss -lnt | awk '\$4 ~ /:${CHECK_PORT}\$/ {found=1} END {exit !found}'" \
+        </dev/null
+}
+
+# ==================== 转发参数 ====================
+
+FORWARD_ARGS=()
+
+case "$FORWARD_MODE" in
+    L)
+        FORWARD_ARGS+=(
+            -L "127.0.0.1:${LOCAL_PORT}:${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT}"
+        )
+        ;;
+    R)
+        FORWARD_ARGS+=(
+            -R "127.0.0.1:${REMOTE_PORT}:${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT}"
+        )
+        ;;
+    BOTH)
+        FORWARD_ARGS+=(
+            -L "127.0.0.1:${LOCAL_PORT}:${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT}"
+            -R "127.0.0.1:${REMOTE_PORT}:${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT}"
+        )
+        ;;
+    NONE)
+        ;;
+    *)
+        echo "错误：不支持的转发模式 $FORWARD_MODE"
+        exit 1
+        ;;
+esac
+
+# ==================== 自动监控 ====================
 
 while true; do
     clear
+
     echo "================================"
-    echo " SSH 隧道自动监控"
-    echo " 本地端口: $LOCAL_PORT"
-    echo " 远程端口: $REMOTE_PORT"
+    echo "       SSH 隧道自动监控"
+    echo "================================"
+    echo "SSH 主机: $SSH_HOST"
+    echo "转发模式: $FORWARD_MODE"
+    echo "本地端口: $LOCAL_PORT"
+    echo "远程端口: $REMOTE_PORT"
     echo "================================"
 
-    # 1. 检查远程端口是否监听
-    echo "[$(date '+%H:%M:%S')] 检查远程端口..."
+    if [ "$CHECK_REMOTE" = true ]; then
+        echo "[$(date '+%H:%M:%S')] 检查远程端口..."
 
-    sshpass -p "$PASSWORD" ssh \
-        -o ConnectTimeout=10 \
-        -o BatchMode=no \
-        "$SSH_HOST" \
-        "ss -lnt | awk '\$4 ~ /:${REMOTE_PORT}\$/ {found=1} END {exit !found}'" \
-        </dev/null
+        if ! check_remote_port; then
+            echo "远程端口 $CHECK_PORT 未监听，${RETRY} 秒后重试..."
+            sleep "$RETRY"
+            continue
+        fi
 
-    if [ $? -ne 0 ]; then
-        echo "远程端口 $REMOTE_PORT 未监听，${RETRY} 秒后重试..."
-        sleep "$RETRY"
-        continue
+        echo "远程端口正常"
     fi
 
-    echo "远程端口正常"
-
-    # 2. 建立 SSH 隧道
-    echo "[$(date '+%H:%M:%S')] 正在建立隧道..."
+    echo "[$(date '+%H:%M:%S')] 正在建立 SSH 连接..."
 
     sshpass -p "$PASSWORD" ssh \
         -N \
-        -L "127.0.0.1:${LOCAL_PORT}:${REMOTE_HOST}:${REMOTE_PORT}" \
-        -o ExitOnForwardFailure=yes \
-        -o ServerAliveInterval=15 \
-        -o ServerAliveCountMax=3 \
-        -o ConnectTimeout=10 \
+        "${SSH_OPTIONS[@]}" \
+        "${FORWARD_ARGS[@]}" \
         "$SSH_HOST"
 
-    echo "[$(date '+%H:%M:%S')] 隧道断开，${RETRY} 秒后重新连接"
+    echo "[$(date '+%H:%M:%S')] SSH 连接断开，${RETRY} 秒后重连"
 
     sleep "$RETRY"
 done
