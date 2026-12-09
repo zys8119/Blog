@@ -3,6 +3,64 @@
 个人爱好，知识积累，点滴成石
 
 
+## 动态ssh映射本地端口
+
+```sh
+
+#!/bin/bash
+
+LOCAL_PORT=8888
+REMOTE_HOST=127.0.0.1
+REMOTE_PORT=7860
+SSH_HOST=yonglai_gpu
+RETRY=3
+
+while true; do
+    clear
+    echo "================================"
+    echo " SSH 隧道自动监控"
+    echo " 本地端口: $LOCAL_PORT"
+    echo " 远程端口: $REMOTE_PORT"
+    echo "================================"
+
+    # 1. 检查远程端口是否监听
+    echo "[$(date '+%H:%M:%S')] 检查远程端口..."
+
+    sshpass -p "$PASSWORD" ssh \
+        -o ConnectTimeout=10 \
+        -o BatchMode=no \
+        "$SSH_HOST" \
+        "ss -lnt | awk '\$4 ~ /:${REMOTE_PORT}\$/ {found=1} END {exit !found}'" \
+        </dev/null
+
+    if [ $? -ne 0 ]; then
+        echo "远程端口 $REMOTE_PORT 未监听，${RETRY} 秒后重试..."
+        sleep "$RETRY"
+        continue
+    fi
+
+    echo "远程端口正常"
+
+    # 2. 建立 SSH 隧道
+    echo "[$(date '+%H:%M:%S')] 正在建立隧道..."
+
+    sshpass -p "$PASSWORD" ssh \
+        -N \
+        -L "127.0.0.1:${LOCAL_PORT}:${REMOTE_HOST}:${REMOTE_PORT}" \
+        -o ExitOnForwardFailure=yes \
+        -o ServerAliveInterval=15 \
+        -o ServerAliveCountMax=3 \
+        -o ConnectTimeout=10 \
+        "$SSH_HOST"
+
+    echo "[$(date '+%H:%M:%S')] 隧道断开，${RETRY} 秒后重新连接"
+
+    sleep "$RETRY"
+done
+
+```
+
+
 ## ssh authorized_keys 自动保存，防止销毁
 
 required_key.pub
