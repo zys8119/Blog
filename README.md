@@ -292,7 +292,7 @@ remote_used_ports() {
     ssh_cmd \
         "${SSH_OPTIONS[@]}" \
         "$SSH_HOST" \
-        "ss -lnt | awk -F: 'NR>1{print \$NF}'" \
+        "ss -lnt | awk 'NR>1{n=split(\$4,a,\":\"); print a[n]}'" \
         </dev/null
 }
 
@@ -315,11 +315,17 @@ resolve_remote_port() {
     return 1
 }
 
+# 一次性拉取本地所有处于监听状态的 TCP 端口（与 remote_used_ports 对应）
+local_used_ports() {
+    command -v lsof >/dev/null 2>&1 || return 1
+    lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1{n=split($9,a,":"); print a[n]}'
+}
+
 # 判断本地端口是否已被监听（占用）
 local_port_in_use() {
-    local port="$1"
-    if command -v lsof >/dev/null 2>&1; then
-        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+    local port="$1" used
+    if used=$(local_used_ports); then
+        grep -qx "$port" <<<"$used"
     else
         (exec 3<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
     fi
@@ -327,16 +333,18 @@ local_port_in_use() {
 
 # 解析可用的本地映射端口：先累计递增，再随机试探；成功时向 stdout 输出端口号
 resolve_local_port() {
-    local p i
+    local used p i
+    used=$(local_used_ports) || used=""
+
     for ((i = 0; i < AUTO_LOCAL_PORT_RANGE; i++)); do
         p=$((LOCAL_PORT + i))
         [ "$p" -gt 65535 ] && break
-        local_port_in_use "$p" || { echo "$p"; return 0; }
+        grep -qx "$p" <<<"$used" || { echo "$p"; return 0; }
     done
 
     for ((i = 0; i < 20; i++)); do
         p=$((20000 + RANDOM % 40000))
-        local_port_in_use "$p" || { echo "$p"; return 0; }
+        grep -qx "$p" <<<"$used" || { echo "$p"; return 0; }
     done
 
     return 1
