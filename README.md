@@ -31,6 +31,15 @@ REMOTE_PORT="${REMOTE_PORT:-8889}"
 REMOTE_TARGET_HOST="${REMOTE_TARGET_HOST:-127.0.0.1}"
 REMOTE_TARGET_PORT="${REMOTE_TARGET_PORT:-7860}"
 
+# 远程端口自动避让（仅 R / BOTH 模式生效）
+# 开启后：指定端口被占用时按 +1 累计递增找空闲端口（7860→7861→…），找不到再随机试探
+AUTO_REMOTE_PORT="${AUTO_REMOTE_PORT:-false}"
+AUTO_REMOTE_PORT_RANGE="${AUTO_REMOTE_PORT_RANGE:-100}"
+
+# 本地端口自动避让（仅 L / BOTH 模式生效），规则同远程：先 +1 累计，再随机
+AUTO_LOCAL_PORT="${AUTO_LOCAL_PORT:-false}"
+AUTO_LOCAL_PORT_RANGE="${AUTO_LOCAL_PORT_RANGE:-100}"
+
 # 远程端口检测
 CHECK_REMOTE="${CHECK_REMOTE:-true}"
 CHECK_PORT="${CHECK_PORT:-7860}"
@@ -41,6 +50,13 @@ RETRY="${RETRY:-3}"
 # 连接成功后远端执行：方式一直接写命令；方式二指定本地脚本（内容发送到远端执行）
 POST_CONNECT_CMD="${POST_CONNECT_CMD:-echo hello word}"
 POST_CONNECT_SCRIPT="${POST_CONNECT_SCRIPT:-}"
+
+is_true() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        true|1|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 usage() {
     cat <<'EOF'
@@ -55,6 +71,10 @@ usage() {
   -r, --remote-port <port>       远程转发端口           (默认: 8889)
       --remote-host <host>       远程转发目标主机       (默认: 127.0.0.1)
       --remote-target-port <port> 远程转发目标端口      (默认: 7860)
+      --auto-remote-port <bool>  R/BOTH 时自动避让远程端口 (默认: false)
+      --auto-port-range <n>      远程累计递增的最大次数   (默认: 100)
+      --auto-local-port <bool>   L/BOTH 时自动避让本地端口 (默认: false)
+      --auto-local-port-range <n> 本地累计递增的最大次数  (默认: 100)
       --check-remote <true|false> 是否检测远程端口       (默认: true)
       --check-port <port>        要检测的远程端口       (默认: 7860)
       --retry <sec>              重试间隔               (默认: 3)
@@ -86,6 +106,10 @@ while [ $# -gt 0 ]; do
         -r|--remote-port)           REMOTE_PORT="$2"; shift 2 ;;
         --remote-host)              REMOTE_TARGET_HOST="$2"; shift 2 ;;
         --remote-target-port)       REMOTE_TARGET_PORT="$2"; shift 2 ;;
+        --auto-remote-port)         AUTO_REMOTE_PORT="$2"; shift 2 ;;
+        --auto-port-range)          AUTO_REMOTE_PORT_RANGE="$2"; shift 2 ;;
+        --auto-local-port)          AUTO_LOCAL_PORT="$2"; shift 2 ;;
+        --auto-local-port-range)    AUTO_LOCAL_PORT_RANGE="$2"; shift 2 ;;
         --check-remote)             CHECK_REMOTE="$2"; shift 2 ;;
         --check-port)               CHECK_PORT="$2"; shift 2 ;;
         --retry)                    RETRY="$2"; shift 2 ;;
@@ -128,34 +152,111 @@ check_remote_port() {
         </dev/null
 }
 
+# 一次性拉取远端所有处于监听状态的 TCP 端口
+remote_used_ports() {
+    sshpass -p "$PASSWORD" ssh \
+        "${SSH_OPTIONS[@]}" \
+        "$SSH_HOST" \
+        "ss -lnt | awk -F: 'NR>1{print \$NF}'" \
+        </dev/null
+}
+
+# 解析可用的远程映射端口：先累计递增，再随机试探；成功时向 stdout 输出端口号
+resolve_remote_port() {
+    local used p i
+    used=$(remote_used_ports) || return 1
+
+    for ((i = 0; i < AUTO_REMOTE_PORT_RANGE; i++)); do
+        p=$((REMOTE_PORT + i))
+        [ "$p" -gt 65535 ] && break
+        grep -qx "$p" <<<"$used" || { echo "$p"; return 0; }
+    done
+
+    for ((i = 0; i < 20; i++)); do
+        p=$((20000 + RANDOM % 40000))
+        grep -qx "$p" <<<"$used" || { echo "$p"; return 0; }
+    done
+
+    return 1
+}
+
+# 判断本地端口是否已被监听（占用）
+local_port_in_use() {
+    local port="$1"
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+    else
+        (exec 3<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
+    fi
+}
+
+# 解析可用的本地映射端口：先累计递增，再随机试探；成功时向 stdout 输出端口号
+resolve_local_port() {
+    local p i
+    for ((i = 0; i < AUTO_LOCAL_PORT_RANGE; i++)); do
+        p=$((LOCAL_PORT + i))
+        [ "$p" -gt 65535 ] && break
+        local_port_in_use "$p" || { echo "$p"; return 0; }
+    done
+
+    for ((i = 0; i < 20; i++)); do
+        p=$((20000 + RANDOM % 40000))
+        local_port_in_use "$p" || { echo "$p"; return 0; }
+    done
+
+    return 1
+}
+
 # ==================== 转发参数 ====================
 
-FORWARD_ARGS=()
+ACTIVE_REMOTE_PORT="$REMOTE_PORT"
+ACTIVE_LOCAL_PORT="$LOCAL_PORT"
 
-case "$FORWARD_MODE" in
-    L)
-        FORWARD_ARGS+=(
-            -L "127.0.0.1:${LOCAL_PORT}:${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT}"
-        )
-        ;;
-    R)
-        FORWARD_ARGS+=(
-            -R "127.0.0.1:${REMOTE_PORT}:${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT}"
-        )
-        ;;
-    BOTH)
-        FORWARD_ARGS+=(
-            -L "127.0.0.1:${LOCAL_PORT}:${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT}"
-            -R "127.0.0.1:${REMOTE_PORT}:${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT}"
-        )
-        ;;
-    NONE)
-        ;;
-    *)
-        echo "错误：不支持的转发模式 $FORWARD_MODE"
-        exit 1
-        ;;
-esac
+build_forward_args() {
+    FORWARD_ARGS=()
+    case "$FORWARD_MODE" in
+        L)
+            FORWARD_ARGS+=(
+                -L "127.0.0.1:${ACTIVE_LOCAL_PORT}:${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT}"
+            )
+            ;;
+        R)
+            FORWARD_ARGS+=(
+                -R "127.0.0.1:${ACTIVE_REMOTE_PORT}:${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT}"
+            )
+            ;;
+        BOTH)
+            FORWARD_ARGS+=(
+                -L "127.0.0.1:${ACTIVE_LOCAL_PORT}:${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT}"
+                -R "127.0.0.1:${ACTIVE_REMOTE_PORT}:${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT}"
+            )
+            ;;
+        NONE)
+            ;;
+        *)
+            echo "错误：不支持的转发模式 $FORWARD_MODE" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# 输出当前实际映射关系
+print_mapping() {
+    case "$FORWARD_MODE" in
+        L)
+            echo "  本地: http://127.0.0.1:${ACTIVE_LOCAL_PORT} -> http://${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT} (远程)"
+            ;;
+        R)
+            echo "  远程: http://127.0.0.1:${ACTIVE_REMOTE_PORT} -> http://${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT} (本地)"
+            ;;
+        BOTH)
+            echo "  本地: http://127.0.0.1:${ACTIVE_LOCAL_PORT} -> http://${LOCAL_TARGET_HOST}:${LOCAL_TARGET_PORT} (远程)"
+            echo "  远程: http://127.0.0.1:${ACTIVE_REMOTE_PORT} -> http://${REMOTE_TARGET_HOST}:${REMOTE_TARGET_PORT} (本地)"
+            ;;
+    esac
+}
+
+build_forward_args
 
 # ==================== 自动监控 ====================
 
@@ -167,11 +268,11 @@ while true; do
     echo "================================"
     echo "SSH 主机: $SSH_HOST"
     echo "转发模式: $FORWARD_MODE"
-    echo "本地端口: $LOCAL_PORT"
-    echo "远程端口: $REMOTE_PORT"
+    echo "本地端口: $LOCAL_PORT  (自动避让: $AUTO_LOCAL_PORT)"
+    echo "远程端口: $REMOTE_PORT  (自动避让: $AUTO_REMOTE_PORT)"
     echo "================================"
 
-    if [ "$CHECK_REMOTE" = true ]; then
+    if is_true "$CHECK_REMOTE"; then
         echo "[$(date '+%H:%M:%S')] 检查远程端口..."
 
         if ! check_remote_port; then
@@ -182,6 +283,48 @@ while true; do
 
         echo "远程端口正常"
     fi
+
+    # 远程端口自动避让：仅 R / BOTH 且开关打开时生效
+    ACTIVE_REMOTE_PORT="$REMOTE_PORT"
+    ACTIVE_LOCAL_PORT="$LOCAL_PORT"
+
+    if is_true "$AUTO_REMOTE_PORT" && { [ "$FORWARD_MODE" = R ] || [ "$FORWARD_MODE" = BOTH ]; }; then
+        echo "[$(date '+%H:%M:%S')] 检查远程端口 ${REMOTE_PORT} 是否被占用..."
+
+        if chosen_port=$(resolve_remote_port); then
+            ACTIVE_REMOTE_PORT="$chosen_port"
+            if [ "$ACTIVE_REMOTE_PORT" != "$REMOTE_PORT" ]; then
+                echo "[$(date '+%H:%M:%S')] 远程端口 ${REMOTE_PORT} 已被占用，改用 ${ACTIVE_REMOTE_PORT}"
+            fi
+            echo "[$(date '+%H:%M:%S')] 当前远程映射端口: ${ACTIVE_REMOTE_PORT}"
+        else
+            echo "错误：${REMOTE_PORT} 起 ${AUTO_REMOTE_PORT_RANGE} 个端口及随机尝试均被占用，${RETRY} 秒后重试..."
+            sleep "$RETRY"
+            continue
+        fi
+    fi
+
+    # 本地端口自动避让：仅 L / BOTH 且开关打开时生效
+    if is_true "$AUTO_LOCAL_PORT" && { [ "$FORWARD_MODE" = L ] || [ "$FORWARD_MODE" = BOTH ]; }; then
+        echo "[$(date '+%H:%M:%S')] 检查本地端口 ${LOCAL_PORT} 是否被占用..."
+
+        if chosen_local=$(resolve_local_port); then
+            ACTIVE_LOCAL_PORT="$chosen_local"
+            if [ "$ACTIVE_LOCAL_PORT" != "$LOCAL_PORT" ]; then
+                echo "[$(date '+%H:%M:%S')] 本地端口 ${LOCAL_PORT} 已被占用，改用 ${ACTIVE_LOCAL_PORT}"
+            fi
+            echo "[$(date '+%H:%M:%S')] 当前本地映射端口: ${ACTIVE_LOCAL_PORT}"
+        else
+            echo "错误：${LOCAL_PORT} 起 ${AUTO_LOCAL_PORT_RANGE} 个端口及随机尝试均被占用，${RETRY} 秒后重试..."
+            sleep "$RETRY"
+            continue
+        fi
+    fi
+
+    build_forward_args
+
+    echo "映射信息:"
+    print_mapping
 
     echo "[$(date '+%H:%M:%S')] 正在建立 SSH 连接并执行远端命令..."
 
@@ -195,8 +338,6 @@ while true; do
 
     sleep "$RETRY"
 done
-
-
 ```
 
 
