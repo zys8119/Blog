@@ -2,6 +2,20 @@
 
 个人爱好，知识积累，点滴成石
 
+## 添加自动补全方式 
+
+bash
+
+```sh
+echo 'source <(sshr --completion bash)' >> ~/.bashrc
+```
+
+zsh
+
+```sh
+echo 'source <(sshr --completion zsh)' >> ~/.zshrc
+exec zsh    # 或新开终端
+```
 
 ## 动态ssh映射本地端口
 
