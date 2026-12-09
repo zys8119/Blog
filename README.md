@@ -14,10 +14,12 @@
 # 例：SSH_HOST=xxx LOCAL_PORT=9999 ./z.sh
 # 或：./z.sh --host xxx --local-port 9999
 
-SSH_HOST="${SSH_HOST:-yonglai_gpu}"
+SSH_HOST="${SSH_HOST:-yonglai}"
 # SSH 端口；留空则用 ssh 默认（22）
 SSH_PORT="${SSH_PORT:-}"
-# 密码只从环境变量读取，避免出现在进程参数里被 ps 看到
+# SSH 私钥路径；留空则不指定，走 ssh 默认（会自动尝试 ~/.ssh/id_ed25519 等）
+SSH_KEY="${SSH_KEY:-}"
+# 密码只从环境变量读取，避免出现在进程参数里被 ps 看到；留空则改用密钥认证
 PASSWORD="${PASSWORD:-}"
 
 # 转发模式：L / R / BOTH / NONE
@@ -29,9 +31,9 @@ LOCAL_TARGET_HOST="${LOCAL_TARGET_HOST:-127.0.0.1}"
 LOCAL_TARGET_PORT="${LOCAL_TARGET_PORT:-7860}"
 
 # 远程转发配置
-REMOTE_PORT="${REMOTE_PORT:-8889}"
+REMOTE_PORT="${REMOTE_PORT:-7860}"
 REMOTE_TARGET_HOST="${REMOTE_TARGET_HOST:-127.0.0.1}"
-REMOTE_TARGET_PORT="${REMOTE_TARGET_PORT:-7860}"
+REMOTE_TARGET_PORT="${REMOTE_TARGET_PORT:-8888}"
 
 # 远程端口自动避让（仅 R / BOTH 模式生效）
 # 开启后：指定端口被占用时按 +1 累计递增找空闲端口（7860→7861→…），找不到再随机试探
@@ -42,9 +44,10 @@ AUTO_REMOTE_PORT_RANGE="${AUTO_REMOTE_PORT_RANGE:-100}"
 AUTO_LOCAL_PORT="${AUTO_LOCAL_PORT:-false}"
 AUTO_LOCAL_PORT_RANGE="${AUTO_LOCAL_PORT_RANGE:-100}"
 
-# 远程端口检测
+# 连接前检测目标服务端口（true/false）
 CHECK_REMOTE="${CHECK_REMOTE:-true}"
-CHECK_PORT="${CHECK_PORT:-7860}"
+# 可选：覆盖检测端口；留空则按转发目标端口（L 查远端，R 查本地）
+CHECK_PORT="${CHECK_PORT:-}"
 
 # 重试间隔
 RETRY="${RETRY:-3}"
@@ -65,8 +68,9 @@ usage() {
 用法: ./z.sh [选项]
   默认值见脚本顶部；也可用同名环境变量覆盖（优先级：参数 > 环境变量 > 默认值）
 
-  -H, --host <host>              SSH 主机/别名          (默认: yonglai_gpu)
+  -H, --host <host>              SSH 主机/别名          (默认: yonglai)
   -P, --port <port>              SSH 端口               (默认: ssh 默认 22)
+  -i, --key <path>               SSH 私钥路径           (默认: 不指定，用 ssh 默认)
   -m, --mode <L|R|BOTH|NONE>     转发模式               (默认: L)
   -l, --local-port <port>        本地转发端口           (默认: 8888)
       --local-host <host>        本地转发目标主机       (默认: 127.0.0.1)
@@ -79,10 +83,11 @@ usage() {
       --auto-local-port <bool>   L/BOTH 时自动避让本地端口 (默认: false)
       --auto-local-port-range <n> 本地累计递增的最大次数  (默认: 100)
       --check-remote <true|false> 是否检测远程端口       (默认: true)
-      --check-port <port>        要检测的远程端口       (默认: 7860)
+      --check-port <port>        覆盖检测端口（留空按转发目标端口）
       --retry <sec>              重试间隔               (默认: 3)
   -c, --cmd <cmd>                连接成功后远端执行的命令
   -s, --script <path>            本地脚本路径（内容发到远端执行），优先于 --cmd
+      --completion [bash|zsh]    输出对应 shell 的补全脚本（默认按当前 shell）
   -h, --help                     显示帮助
 
   密码只从环境变量 PASSWORD 读取，例如：
@@ -90,9 +95,89 @@ usage() {
 EOF
 }
 
+print_completion() {
+    case "$1" in
+        zsh)
+            cat <<'ZSH'
+#compdef z.sh
+
+_z_sh() {
+    _arguments -s \
+        '(-h --help)'{-h,--help}'[显示帮助]' \
+        '(-H --host)'{-H,--host}'[SSH 主机/别名]:host:' \
+        '(-P --port)'{-P,--port}'[SSH 端口]:port:' \
+        '(-i --key)'{-i,--key}'[SSH 私钥路径]:key:_files' \
+        '(-m --mode)'{-m,--mode}'[转发模式]:mode:(L R BOTH NONE)' \
+        '(-l --local-port)'{-l,--local-port}'[本地转发端口]:port:' \
+        '--local-host[本地转发目标主机]:host:' \
+        '--local-target-port[本地转发目标端口]:port:' \
+        '(-r --remote-port)'{-r,--remote-port}'[远程转发端口]:port:' \
+        '--remote-host[远程转发目标主机]:host:' \
+        '--remote-target-port[远程转发目标端口]:port:' \
+        '--auto-remote-port[自动避让远程端口]:bool:(true false)' \
+        '--auto-port-range[远程累计递增最大次数]:n:' \
+        '--auto-local-port[自动避让本地端口]:bool:(true false)' \
+        '--auto-local-port-range[本地累计递增最大次数]:n:' \
+        '--check-remote[连接前检测目标端口]:bool:(true false)' \
+        '--check-port[覆盖检测端口]:port:' \
+        '--retry[重试间隔秒数]:sec:' \
+        '(-c --cmd)'{-c,--cmd}'[连接成功后远端执行的命令]:cmd:' \
+        '(-s --script)'{-s,--script}'[本地脚本路径]:file:_files' \
+        '--completion[生成补全脚本]:shell:(bash zsh)'
+}
+
+if [ "$funcstack[1]" = "_z_sh" ]; then
+    _z_sh "$@"
+else
+    compdef _z_sh z.sh ./z.sh
+fi
+ZSH
+            ;;
+        bash)
+            cat <<'BASH'
+_z_sh_complete() {
+    local cur prev opts
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    opts="-H --host -P --port -i --key -m --mode -l --local-port --local-host --local-target-port -r --remote-port --remote-host --remote-target-port --auto-remote-port --auto-port-range --auto-local-port --auto-local-port-range --check-remote --check-port --retry -c --cmd -s --script -h --help --completion"
+
+    case "$prev" in
+        -m|--mode) COMPREPLY=( $(compgen -W "L R BOTH NONE" -- "$cur") ); return 0 ;;
+        --auto-remote-port|--auto-local-port|--check-remote) COMPREPLY=( $(compgen -W "true false" -- "$cur") ); return 0 ;;
+        -i|--key|-s|--script) COMPREPLY=( $(compgen -f -- "$cur") ); return 0 ;;
+        --completion) COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") ); return 0 ;;
+        -H|--host|-P|--port|-l|--local-port|--local-host|--local-target-port|-r|--remote-port|--remote-host|--remote-target-port|--auto-port-range|--auto-local-port-range|--check-port|--retry|-c|--cmd) return 0 ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+    fi
+}
+complete -F _z_sh_complete z.sh ./z.sh
+BASH
+            ;;
+        *)
+            echo "未知 shell: $1（可选: bash / zsh）" >&2
+            return 1
+            ;;
+    esac
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
+        --completion)
+            _shell="${2:-}"
+            if [ -z "$_shell" ]; then
+                case "${SHELL##*/}" in
+                    zsh) _shell=zsh ;;
+                    *)   _shell=bash ;;
+                esac
+            fi
+            print_completion "$_shell" || exit 1
+            exit 0
+            ;;
     esac
 
     if [ $# -lt 2 ]; then
@@ -103,6 +188,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -H|--host)                  SSH_HOST="$2"; shift 2 ;;
         -P|--port)                  SSH_PORT="$2"; shift 2 ;;
+        -i|--key)                   SSH_KEY="$2"; shift 2 ;;
         -m|--mode)                  FORWARD_MODE="$2"; shift 2 ;;
         -l|--local-port)            LOCAL_PORT="$2"; shift 2 ;;
         --local-host)               LOCAL_TARGET_HOST="$2"; shift 2 ;;
@@ -137,6 +223,20 @@ if [ -n "$SSH_PORT" ]; then
     SSH_OPTIONS+=(-p "$SSH_PORT")
 fi
 
+# 指定了私钥则追加到 ssh 参数
+if [ -n "$SSH_KEY" ]; then
+    SSH_OPTIONS+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
+fi
+
+# 有密码用 sshpass；没有密码则直接 ssh（走密钥认证，如 ~/.ssh/id_ed25519）
+ssh_cmd() {
+    if [ -n "$PASSWORD" ]; then
+        sshpass -p "$PASSWORD" ssh "$@"
+    else
+        ssh "$@"
+    fi
+}
+
 # 若指定了本地脚本，则读取其内容作为远端执行的命令
 if [ -n "$POST_CONNECT_SCRIPT" ]; then
     if [ ! -f "$POST_CONNECT_SCRIPT" ]; then
@@ -153,17 +253,33 @@ REMOTE_CMD="echo ${POST_CONNECT_B64} | base64 -d | bash; exec sleep infinity"
 
 # ==================== 端口检测 ====================
 
-check_remote_port() {
-    sshpass -p "$PASSWORD" ssh \
+# 判断远端指定端口是否在监听
+remote_port_listening() {
+    local port="$1"
+    ssh_cmd \
         "${SSH_OPTIONS[@]}" \
         "$SSH_HOST" \
-        "ss -lnt | awk '\$4 ~ /:${CHECK_PORT}\$/ {found=1} END {exit !found}'" \
+        "ss -lnt | awk '\$4 ~ /:${port}\$/ {found=1} END {exit !found}'" \
         </dev/null
+}
+
+# 按转发方向检测“目标服务”是否就绪
+#   L: 远端目标端口（LOCAL_TARGET_PORT）
+#   R: 本地目标端口（REMOTE_TARGET_PORT）
+#   BOTH: 两边都查
+check_target_service() {
+    case "$FORWARD_MODE" in
+        L)    remote_port_listening "${CHECK_PORT:-$LOCAL_TARGET_PORT}" ;;
+        R)    local_port_in_use "${CHECK_PORT:-$REMOTE_TARGET_PORT}" ;;
+        BOTH) remote_port_listening "${CHECK_PORT:-$LOCAL_TARGET_PORT}" && \
+              local_port_in_use "$REMOTE_TARGET_PORT" ;;
+        *)    return 0 ;;
+    esac
 }
 
 # 一次性拉取远端所有处于监听状态的 TCP 端口
 remote_used_ports() {
-    sshpass -p "$PASSWORD" ssh \
+    ssh_cmd \
         "${SSH_OPTIONS[@]}" \
         "$SSH_HOST" \
         "ss -lnt | awk -F: 'NR>1{print \$NF}'" \
@@ -282,15 +398,15 @@ while true; do
     echo "================================"
 
     if is_true "$CHECK_REMOTE"; then
-        echo "[$(date '+%H:%M:%S')] 检查远程端口..."
+        echo "[$(date '+%H:%M:%S')] 检查目标服务端口..."
 
-        if ! check_remote_port; then
-            echo "远程端口 $CHECK_PORT 未监听，${RETRY} 秒后重试..."
+        if ! check_target_service; then
+            echo "目标服务端口未监听（L 查远端目标，R 查本地目标），${RETRY} 秒后重试..."
             sleep "$RETRY"
             continue
         fi
 
-        echo "远程端口正常"
+        echo "目标服务正常"
     fi
 
     # 远程端口自动避让：仅 R / BOTH 且开关打开时生效
@@ -337,7 +453,7 @@ while true; do
 
     echo "[$(date '+%H:%M:%S')] 正在建立 SSH 连接并执行远端命令..."
 
-    sshpass -p "$PASSWORD" ssh \
+    ssh_cmd \
         "${SSH_OPTIONS[@]}" \
         "${FORWARD_ARGS[@]}" \
         "$SSH_HOST" \
