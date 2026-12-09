@@ -9,30 +9,91 @@
 
 #!/bin/bash
 
-# ==================== 基础配置 ====================
+# ==================== 默认配置（可被环境变量 / 命令行参数覆盖） ====================
+# 优先级：命令行参数 > 环境变量 > 下面的默认值
+# 例：SSH_HOST=xxx LOCAL_PORT=9999 ./z.sh
+# 或：./z.sh --host xxx --local-port 9999
 
-SSH_HOST="yonglai_gpu"
-PASSWORD="${PASSWORD}"
+SSH_HOST="${SSH_HOST:-yonglai_gpu}"
+# 密码只从环境变量读取，避免出现在进程参数里被 ps 看到
+PASSWORD="${PASSWORD:-}"
 
 # 转发模式：L / R / BOTH / NONE
-FORWARD_MODE="L"
+FORWARD_MODE="${FORWARD_MODE:-L}"
 
 # 本地转发配置
-LOCAL_PORT=8888
-LOCAL_TARGET_HOST="127.0.0.1"
-LOCAL_TARGET_PORT=7860
+LOCAL_PORT="${LOCAL_PORT:-8888}"
+LOCAL_TARGET_HOST="${LOCAL_TARGET_HOST:-127.0.0.1}"
+LOCAL_TARGET_PORT="${LOCAL_TARGET_PORT:-7860}"
 
 # 远程转发配置
-REMOTE_PORT=8889
-REMOTE_TARGET_HOST="127.0.0.1"
-REMOTE_TARGET_PORT=7860
+REMOTE_PORT="${REMOTE_PORT:-8889}"
+REMOTE_TARGET_HOST="${REMOTE_TARGET_HOST:-127.0.0.1}"
+REMOTE_TARGET_PORT="${REMOTE_TARGET_PORT:-7860}"
 
 # 远程端口检测
-CHECK_REMOTE=true
-CHECK_PORT=7860
+CHECK_REMOTE="${CHECK_REMOTE:-true}"
+CHECK_PORT="${CHECK_PORT:-7860}"
 
 # 重试间隔
-RETRY=3
+RETRY="${RETRY:-3}"
+
+# 连接成功后远端执行：方式一直接写命令；方式二指定本地脚本（内容发送到远端执行）
+POST_CONNECT_CMD="${POST_CONNECT_CMD:-echo hello word}"
+POST_CONNECT_SCRIPT="${POST_CONNECT_SCRIPT:-}"
+
+usage() {
+    cat <<'EOF'
+用法: ./z.sh [选项]
+  默认值见脚本顶部；也可用同名环境变量覆盖（优先级：参数 > 环境变量 > 默认值）
+
+  -H, --host <host>              SSH 主机/别名          (默认: yonglai_gpu)
+  -m, --mode <L|R|BOTH|NONE>     转发模式               (默认: L)
+  -l, --local-port <port>        本地转发端口           (默认: 8888)
+      --local-host <host>        本地转发目标主机       (默认: 127.0.0.1)
+      --local-target-port <port> 本地转发目标端口       (默认: 7860)
+  -r, --remote-port <port>       远程转发端口           (默认: 8889)
+      --remote-host <host>       远程转发目标主机       (默认: 127.0.0.1)
+      --remote-target-port <port> 远程转发目标端口      (默认: 7860)
+      --check-remote <true|false> 是否检测远程端口       (默认: true)
+      --check-port <port>        要检测的远程端口       (默认: 7860)
+      --retry <sec>              重试间隔               (默认: 3)
+  -c, --cmd <cmd>                连接成功后远端执行的命令
+  -s, --script <path>            本地脚本路径（内容发到远端执行），优先于 --cmd
+  -h, --help                     显示帮助
+
+  密码只从环境变量 PASSWORD 读取，例如：
+      PASSWORD='***' ./z.sh --host yonglai_gpu
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+    esac
+
+    if [ $# -lt 2 ]; then
+        echo "参数 $1 缺少值" >&2
+        exit 1
+    fi
+
+    case "$1" in
+        -H|--host)                  SSH_HOST="$2"; shift 2 ;;
+        -m|--mode)                  FORWARD_MODE="$2"; shift 2 ;;
+        -l|--local-port)            LOCAL_PORT="$2"; shift 2 ;;
+        --local-host)               LOCAL_TARGET_HOST="$2"; shift 2 ;;
+        --local-target-port)        LOCAL_TARGET_PORT="$2"; shift 2 ;;
+        -r|--remote-port)           REMOTE_PORT="$2"; shift 2 ;;
+        --remote-host)              REMOTE_TARGET_HOST="$2"; shift 2 ;;
+        --remote-target-port)       REMOTE_TARGET_PORT="$2"; shift 2 ;;
+        --check-remote)             CHECK_REMOTE="$2"; shift 2 ;;
+        --check-port)               CHECK_PORT="$2"; shift 2 ;;
+        --retry)                    RETRY="$2"; shift 2 ;;
+        -c|--cmd)                   POST_CONNECT_CMD="$2"; shift 2 ;;
+        -s|--script)                POST_CONNECT_SCRIPT="$2"; shift 2 ;;
+        *) echo "未知参数: $1" >&2; usage >&2; exit 1 ;;
+    esac
+done
 
 # ==================== SSH 参数 ====================
 
@@ -42,6 +103,20 @@ SSH_OPTIONS=(
     -o ServerAliveCountMax=3
     -o ConnectTimeout=10
 )
+
+# 若指定了本地脚本，则读取其内容作为远端执行的命令
+if [ -n "$POST_CONNECT_SCRIPT" ]; then
+    if [ ! -f "$POST_CONNECT_SCRIPT" ]; then
+        echo "错误：本地脚本不存在：$POST_CONNECT_SCRIPT" >&2
+        exit 1
+    fi
+    POST_CONNECT_CMD=$(cat "$POST_CONNECT_SCRIPT")
+fi
+
+# 远端命令用 base64 传输，避免引号/特殊字符被二次解析
+# 执行完命令后用 sleep 保活，确保隧道不因命令结束而断开
+POST_CONNECT_B64=$(printf '%s' "$POST_CONNECT_CMD" | base64 | tr -d '\n')
+REMOTE_CMD="echo ${POST_CONNECT_B64} | base64 -d | bash; exec sleep infinity"
 
 # ==================== 端口检测 ====================
 
@@ -108,18 +183,19 @@ while true; do
         echo "远程端口正常"
     fi
 
-    echo "[$(date '+%H:%M:%S')] 正在建立 SSH 连接..."
+    echo "[$(date '+%H:%M:%S')] 正在建立 SSH 连接并执行远端命令..."
 
     sshpass -p "$PASSWORD" ssh \
-        -N \
         "${SSH_OPTIONS[@]}" \
         "${FORWARD_ARGS[@]}" \
-        "$SSH_HOST"
+        "$SSH_HOST" \
+        "$REMOTE_CMD"
 
     echo "[$(date '+%H:%M:%S')] SSH 连接断开，${RETRY} 秒后重连"
 
     sleep "$RETRY"
 done
+
 
 ```
 
