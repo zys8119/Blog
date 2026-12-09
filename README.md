@@ -15,6 +15,8 @@
 # 或：./z.sh --host xxx --local-port 9999
 
 SSH_HOST="${SSH_HOST:-yonglai_gpu}"
+# SSH 端口；留空则用 ssh 默认（22）
+SSH_PORT="${SSH_PORT:-}"
 # 密码只从环境变量读取，避免出现在进程参数里被 ps 看到
 PASSWORD="${PASSWORD:-}"
 
@@ -64,6 +66,7 @@ usage() {
   默认值见脚本顶部；也可用同名环境变量覆盖（优先级：参数 > 环境变量 > 默认值）
 
   -H, --host <host>              SSH 主机/别名          (默认: yonglai_gpu)
+  -P, --port <port>              SSH 端口               (默认: ssh 默认 22)
   -m, --mode <L|R|BOTH|NONE>     转发模式               (默认: L)
   -l, --local-port <port>        本地转发端口           (默认: 8888)
       --local-host <host>        本地转发目标主机       (默认: 127.0.0.1)
@@ -99,6 +102,7 @@ while [ $# -gt 0 ]; do
 
     case "$1" in
         -H|--host)                  SSH_HOST="$2"; shift 2 ;;
+        -P|--port)                  SSH_PORT="$2"; shift 2 ;;
         -m|--mode)                  FORWARD_MODE="$2"; shift 2 ;;
         -l|--local-port)            LOCAL_PORT="$2"; shift 2 ;;
         --local-host)               LOCAL_TARGET_HOST="$2"; shift 2 ;;
@@ -127,6 +131,11 @@ SSH_OPTIONS=(
     -o ServerAliveCountMax=3
     -o ConnectTimeout=10
 )
+
+# 指定了端口则追加到 ssh 参数
+if [ -n "$SSH_PORT" ]; then
+    SSH_OPTIONS+=(-p "$SSH_PORT")
+fi
 
 # 若指定了本地脚本，则读取其内容作为远端执行的命令
 if [ -n "$POST_CONNECT_SCRIPT" ]; then
@@ -266,7 +275,7 @@ while true; do
     echo "================================"
     echo "       SSH 隧道自动监控"
     echo "================================"
-    echo "SSH 主机: $SSH_HOST"
+    echo "SSH 主机: $SSH_HOST${SSH_PORT:+ (端口: $SSH_PORT)}"
     echo "转发模式: $FORWARD_MODE"
     echo "本地端口: $LOCAL_PORT  (自动避让: $AUTO_LOCAL_PORT)"
     echo "远程端口: $REMOTE_PORT  (自动避让: $AUTO_REMOTE_PORT)"
@@ -338,6 +347,7 @@ while true; do
 
     sleep "$RETRY"
 done
+
 ```
 
 
