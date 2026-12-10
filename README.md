@@ -2,6 +2,20 @@
 
 个人爱好，知识积累，点滴成石
 
+## 先检查 APFS 卷的所有者权限
+
+```sh
+# 先检查 APFS 卷的所有者权限
+diskutil info /Volumes/zys | grep -E 'File System Personality|Type \(Bundle\)|Owners'
+重点看：
+File System Personality: APFS
+Owners: Enabled
+
+
+如果 Owners 是 Disabled，可以执行：
+sudo diskutil enableOwnership /Volumes/zys
+```
+
 ## 添加自动补全方式 
 
 bash
