@@ -2,6 +2,66 @@
 
 个人爱好，知识积累，点滴成石
 
+## smy 密码更改
+
+```go
+// Command hashpw 独立生成 bcrypt 密码哈希，与系统内 security.BcryptHasher 使用的算法和 cost 保持一致。
+// 用法：
+//
+//	go run ./cmd/hashpw -password "your-password"
+//	echo -n "your-password" | go run ./cmd/hashpw
+//	go run ./cmd/hashpw -password "your-password" -verify "$2a$10$..."
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+func main() {
+	password := flag.String("password", "", "要生成哈希的明文密码；为空时从标准输入读取")
+	verify := flag.String("verify", "", "可选：校验给定哈希是否与密码匹配")
+	flag.Parse()
+
+	plain := *password
+	if plain == "" {
+		reader := bufio.NewReader(os.Stdin)
+		line, err := reader.ReadString('\n')
+		if err != nil && len(line) == 0 {
+			fmt.Fprintln(os.Stderr, "读取密码失败: 请通过 -password 或标准输入提供密码")
+			os.Exit(1)
+		}
+		plain = strings.TrimRight(line, "\r\n")
+	}
+	if plain == "" {
+		fmt.Fprintln(os.Stderr, "密码不能为空")
+		os.Exit(1)
+	}
+
+	if *verify != "" {
+		if err := bcrypt.CompareHashAndPassword([]byte(*verify), []byte(plain)); err != nil {
+			fmt.Println("不匹配")
+			os.Exit(1)
+		}
+		fmt.Println("匹配")
+		return
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "生成哈希失败:", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(hash))
+}
+
+```
+
 ## sshr 
 
 ```
