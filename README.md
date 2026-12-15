@@ -2,6 +2,102 @@
 
 个人爱好，知识积累，点滴成石
 
+## 密码生成代码
+
+```ts
+import { randomInt } from "crypto";
+
+export const CHARSET_GROUPS: Record<string, string> = {
+  digits: "0123456789",
+  lower: "abcdefghijklmnopqrstuvwxyz",
+  upper: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  letters: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+  symbols: ".,/?~!@#$%^&*()_+-=",
+};
+
+export const MODE_ALIASES: Record<string, string> = {
+  digit: "digits",
+  digits: "digits",
+  num: "digits",
+  number: "digits",
+  numbers: "digits",
+  数字: "digits",
+  lower: "lower",
+  lowercase: "lower",
+  小写: "lower",
+  upper: "upper",
+  uppercase: "upper",
+  大写: "upper",
+  letter: "letters",
+  letters: "letters",
+  alpha: "letters",
+  alphabet: "letters",
+  字母: "letters",
+  symbol: "symbols",
+  symbols: "symbols",
+  special: "symbols",
+  specials: "symbols",
+  符号: "symbols",
+  特殊符号: "symbols",
+  all: "all",
+  全部: "all",
+  所有: "all",
+};
+
+export function normalizeModes(spec: string): string[] {
+  const tokens = spec
+    .split(/[,+|]/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error("未指定字符组合模式，可用: digits,lower,upper,letters,symbols,all");
+  }
+  const selected = new Set<string>();
+  for (const token of tokens) {
+    const key = MODE_ALIASES[token.toLowerCase()] ?? MODE_ALIASES[token];
+    if (!key) {
+      throw new Error(
+        `未知字符组合模式: ${token}（可用: digits,lower,upper,letters,symbols,all，支持逗号或 + 连接）`,
+      );
+    }
+    if (key === "all") {
+      for (const name of Object.keys(CHARSET_GROUPS)) selected.add(name);
+    } else {
+      selected.add(key);
+    }
+  }
+  return [...selected];
+}
+
+function pick(pool: string): string {
+  return pool[randomInt(pool.length)];
+}
+
+export function randomPassword(length = 6, modeSpec = "all"): string {
+  if (!Number.isInteger(length) || length < 1) {
+    throw new Error(`密码长度必须是正整数，当前为 ${length}`);
+  }
+  const groups = normalizeModes(modeSpec).map((name) => CHARSET_GROUPS[name]);
+  const pool = [...new Set(groups.join(""))].join("");
+  const chars: string[] = [];
+
+  // 每个已选模式至少出现一次（长度不足时按并集填充）
+  for (const group of groups) {
+    if (chars.length >= length) break;
+    chars.push(pick(group));
+  }
+  while (chars.length < length) chars.push(pick(pool));
+
+  // Fisher–Yates 洗牌，避免必选字符固定在开头
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join("");
+}
+
+```
+
 ## smy 密码更改
 
 ```go
