@@ -2,6 +2,12 @@
 
 个人爱好，知识积累，点滴成石
 
+## sshr 
+
+```
+/usr/local/bin/sshr -H yonglai -m R -r 35501 --remote-bind-host 0.0.0.0 --remote-target-port 8788 --retry 5
+```
+
 ## 先检查 APFS 卷的所有者权限
 
 ```sh
