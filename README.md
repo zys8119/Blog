@@ -2,6 +2,632 @@
 
 个人爱好，知识积累，点滴成石
 
+## smy 获取token
+
+```go
+// login-token-demo 用于演示通过账号自动获取 PC、App（手机号）以及小程序登录 token。
+//
+// 用法示例：
+//
+//	go run ./cmd/login-token-demo -account admin
+//	go run ./cmd/login-token-demo -account 13800138000
+//	go run ./cmd/login-token-demo -app-user-id <app_user_id>
+//	go run ./cmd/login-token-demo -account admin -mobile 13800138000 -base-url http://127.0.0.1:8899
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/golang-jwt/jwt/v4"
+
+	_ "github.com/go-sql-driver/mysql"
+
+	appconfig "yl_smy_gin/internal/config"
+	"yl_smy_gin/internal/shared/infrastructure/security"
+)
+
+const mobileAccountPattern = `^1[3-9][0-9]{9}$`
+
+var mobileAccountRegexp = regexp.MustCompile(mobileAccountPattern)
+var captchaTextPattern = regexp.MustCompile(`(?s)<text[^>]*>([^<]*)</text>`)
+
+type tokenSection struct {
+	OK           bool     `json:"ok"`
+	AccessToken  string   `json:"accessToken,omitempty"`
+	SessionID    string   `json:"sessionId,omitempty"`
+	TenantID     string   `json:"tenantId,omitempty"`
+	AppUserID    string   `json:"appUserId,omitempty"`
+	TenantIDs    []string `json:"tenantIds,omitempty"`
+	IsSuperAdmin *bool    `json:"isSuperAdmin,omitempty"`
+	Mobile       string   `json:"mobile,omitempty"`
+	User         any      `json:"user,omitempty"`
+	Profile      any      `json:"profile,omitempty"`
+	Skipped      bool     `json:"skipped,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
+	Error        string   `json:"error,omitempty"`
+}
+
+type report struct {
+	BaseURL     string        `json:"baseUrl"`
+	TenantID    string        `json:"tenantId"`
+	PC          *tokenSection `json:"pc,omitempty"`
+	App         *tokenSection `json:"app,omitempty"`
+	MiniProgram *tokenSection `json:"miniProgram,omitempty"`
+}
+
+func main() {
+	var (
+		configPath = flag.String("config", "config.yaml", "config.yaml 路径，用于读取 sm4Key、租户、短信万能码、数据库、JWT 密钥、服务端口")
+		account    = flag.String("account", "", "登录账号：平台账号或 App 手机号（与 -app-user-id、-wx-code 至少提供一个）")
+		password   = flag.String("password", "", "平台账号密码（默认读取 config.yaml seed.adminPassword，再默认 123456）")
+		mobile     = flag.String("mobile", "", "App 登录手机号（不传时自动使用手机号账号或平台账号绑定的手机号）")
+		appUserID  = flag.String("app-user-id", "", "App 用户 ID：直接为该 App 用户签发 token（需要数据库连接与 auth.jwtSecret）")
+		tenantID   = flag.String("tenant", "", "租户 ID（默认读取 config.yaml seed.tenantId）")
+		baseURL    = flag.String("base-url", "", "服务地址（默认 http://127.0.0.1:<config server.address 端口>）")
+		clients    = flag.String("clients", "", "要获取的 token：pc,app,mini 逗号分隔（默认按账号自动选择）")
+		wxCode     = flag.String("wx-code", "", "小程序登录 code（获取 mini token 时使用）")
+		smsCode    = flag.String("sms-code", "", "App 短信验证码（默认读取 config.yaml app.sms.masterCode，再默认 666666）")
+		sm4Key     = flag.String("sm4-key", "", "SM4 密钥（默认读取 config.yaml auth.sm4Key）")
+		deviceID   = flag.String("device-id", "login-token-demo", "设备 ID")
+	)
+	flag.Parse()
+
+	acc := strings.TrimSpace(*account)
+	appUser := strings.TrimSpace(*appUserID)
+	wxCodeValue := strings.TrimSpace(*wxCode)
+	if acc == "" && appUser == "" && wxCodeValue == "" {
+		fmt.Fprintln(os.Stderr, "用法: go run ./cmd/login-token-demo -account admin")
+		fmt.Fprintln(os.Stderr, "      go run ./cmd/login-token-demo -account 13800138000")
+		fmt.Fprintln(os.Stderr, "      go run ./cmd/login-token-demo -app-user-id <app_user_id>")
+		flag.Usage()
+		os.Exit(2)
+	}
+
+	cfg := loadConfig(*configPath)
+	key := firstNonEmpty(*sm4Key, os.Getenv("AUTH_SM4_KEY"), cfg.Auth.SM4Key, "1234567890abcdef")
+	if len(key) != 16 {
+		fmt.Fprintf(os.Stderr, "SM4 密钥长度必须为 16 位，当前为 %d 位\n", len(key))
+		os.Exit(2)
+	}
+	pwd := firstNonEmpty(*password, os.Getenv("SEED_ADMIN_PASSWORD"), cfg.Seed.AdminPassword, "123456")
+	tenantFlag := strings.TrimSpace(*tenantID)
+	tenant := firstNonEmpty(tenantFlag, cfg.Seed.TenantID, "tenant-default")
+	code := firstNonEmpty(*smsCode, cfg.App.SMS.MasterCode, "666666")
+	base := resolveBaseURL(*baseURL, cfg.Server.Address)
+
+	wantPC, wantApp, wantMini := resolveClients(*clients, acc, appUser, wxCodeValue)
+
+	out := report{BaseURL: base, TenantID: tenant}
+	failed := false
+	pcToken := ""
+
+	if wantPC {
+		section, err := loginPC(base, acc, pwd, tenant, strings.TrimSpace(*deviceID), key)
+		if err != nil {
+			out.PC = &tokenSection{OK: false, Error: err.Error()}
+			failed = true
+		} else {
+			out.PC = &section
+			pcToken = section.AccessToken
+		}
+	}
+
+	if wantApp {
+		if appUser != "" {
+			section, err := issueAppTokenByUserID(cfg, appUser, tenantFlag, "app", strings.TrimSpace(*deviceID))
+			if err != nil {
+				out.App = &tokenSection{OK: false, Error: err.Error()}
+				failed = true
+			} else {
+				out.App = &section
+				if section.TenantID != "" {
+					out.TenantID = section.TenantID
+				}
+			}
+		} else {
+			appMobile := strings.TrimSpace(*mobile)
+			if appMobile == "" && mobileAccountRegexp.MatchString(acc) {
+				appMobile = acc
+			}
+			if appMobile == "" && pcToken != "" {
+				// PC 登录成功后，尝试从平台账号详情中取绑定手机号，方便仅提供账号即可同时拿到 App token。
+				appMobile = lookupPlatformMobile(base, pcToken)
+			}
+			if appMobile == "" {
+				out.App = &tokenSection{OK: false, Skipped: true, Reason: "未找到 App 手机号：请使用手机号作为 -account，或通过 -mobile / -app-user-id 指定"}
+			} else {
+				section, err := loginApp(base, tenant, appMobile, code, "app", strings.TrimSpace(*deviceID))
+				if err != nil {
+					out.App = &tokenSection{OK: false, Error: err.Error()}
+					failed = true
+				} else {
+					out.App = &section
+				}
+			}
+		}
+	}
+
+	if wantMini {
+		if wxCodeValue == "" {
+			out.MiniProgram = &tokenSection{OK: false, Skipped: true, Reason: "获取小程序 token 需要提供 -wx-code（wx.login 返回的 code）"}
+		} else {
+			section, err := loginWxMini(base, tenant, wxCodeValue, strings.TrimSpace(*deviceID))
+			if err != nil {
+				out.MiniProgram = &tokenSection{OK: false, Error: err.Error()}
+				failed = true
+			} else {
+				out.MiniProgram = &section
+			}
+		}
+	}
+
+	raw, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "格式化结果失败: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(raw))
+	if failed {
+		os.Exit(1)
+	}
+}
+
+// loadConfig 复用服务端配置加载逻辑，自动加载同目录 .env 并应用环境变量覆盖。
+func loadConfig(path string) appconfig.Config {
+	cfg, err := appconfig.Load(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[warn] 加载配置文件 %s 失败（将回退到命令行参数与默认值）: %v\n", path, err)
+	}
+	return cfg
+}
+
+func resolveBaseURL(flagValue, serverAddress string) string {
+	if value := strings.TrimSpace(flagValue); value != "" {
+		return strings.TrimRight(value, "/")
+	}
+	if value := strings.TrimSpace(os.Getenv("LOGIN_DEMO_BASE_URL")); value != "" {
+		return strings.TrimRight(value, "/")
+	}
+	addr := strings.TrimSpace(serverAddress)
+	if addr == "" {
+		addr = ":8899"
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	return strings.TrimRight(addr, "/")
+}
+
+func resolveClients(raw, account, appUserID, wxCode string) (wantPC, wantApp, wantMini bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if account != "" && !mobileAccountRegexp.MatchString(account) {
+			wantPC = true
+		}
+		if appUserID != "" || account != "" {
+			wantApp = true
+		}
+		if wxCode != "" {
+			wantMini = true
+		}
+		return
+	}
+	for _, part := range strings.Split(trimmed, ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "pc", "platform":
+			wantPC = true
+		case "app", "mobile":
+			wantApp = true
+		case "mini", "mini-program", "miniprogram", "wx", "wx-mini":
+			wantMini = true
+		}
+	}
+	return
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+type loginPayload struct {
+	Account     string `json:"account"`
+	Password    string `json:"password"`
+	TenantID    string `json:"tenantId"`
+	ClientType  string `json:"clientType"`
+	DeviceID    string `json:"deviceId"`
+	CaptchaID   string `json:"captchaId"`
+	CaptchaCode string `json:"captchaCode"`
+}
+
+func loginPC(baseURL, account, password, tenantID, deviceID, sm4Key string) (tokenSection, error) {
+	captchaID, captchaCode := "", ""
+	if info, err := fetchCaptcha(baseURL); err != nil {
+		fmt.Fprintf(os.Stderr, "[warn] 获取图形验证码失败，将不带验证码尝试登录: %v\n", err)
+	} else {
+		captchaID, captchaCode = info.id, info.code
+	}
+	plain, err := json.Marshal(loginPayload{
+		Account:     account,
+		Password:    password,
+		TenantID:    tenantID,
+		ClientType:  "pc",
+		DeviceID:    deviceID,
+		CaptchaID:   captchaID,
+		CaptchaCode: captchaCode,
+	})
+	if err != nil {
+		return tokenSection{}, err
+	}
+	obj, err := security.EncryptSM4Hex([]byte(sm4Key), string(plain))
+	if err != nil {
+		return tokenSection{}, fmt.Errorf("SM4 加密登录参数失败: %w", err)
+	}
+	data, err := doJSON(http.MethodPost, baseURL+"/api/v1/auth/login", map[string]string{"obj": obj}, "")
+	if err != nil {
+		return tokenSection{}, err
+	}
+	var res struct {
+		AccessToken  string   `json:"accessToken"`
+		SessionID    string   `json:"sessionId"`
+		TenantID     string   `json:"tenantId"`
+		TenantIDs    []string `json:"tenantIds"`
+		IsSuperAdmin bool     `json:"isSuperAdmin"`
+	}
+	if err := json.Unmarshal(data, &res); err != nil {
+		return tokenSection{}, fmt.Errorf("解析 PC 登录响应失败: %w", err)
+	}
+	if res.AccessToken == "" {
+		return tokenSection{}, errors.New("PC 登录响应中缺少 accessToken")
+	}
+	superAdmin := res.IsSuperAdmin
+	return tokenSection{
+		OK:           true,
+		AccessToken:  res.AccessToken,
+		SessionID:    res.SessionID,
+		TenantID:     res.TenantID,
+		TenantIDs:    res.TenantIDs,
+		IsSuperAdmin: &superAdmin,
+	}, nil
+}
+
+type captchaInfo struct {
+	id   string
+	code string
+}
+
+func fetchCaptcha(baseURL string) (captchaInfo, error) {
+	data, err := doJSON(http.MethodGet, baseURL+"/api/v1/auth/captcha", nil, "")
+	if err != nil {
+		return captchaInfo{}, err
+	}
+	var body struct {
+		CaptchaID string `json:"captchaId"`
+		ImageData string `json:"imageData"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return captchaInfo{}, fmt.Errorf("解析验证码响应失败: %w", err)
+	}
+	id := strings.TrimSpace(body.CaptchaID)
+	if id == "" {
+		return captchaInfo{}, errors.New("验证码响应中缺少 captchaId")
+	}
+	code, err := extractCaptchaCode(body.ImageData)
+	if err != nil {
+		return captchaInfo{}, err
+	}
+	return captchaInfo{id: id, code: code}, nil
+}
+
+// extractCaptchaCode 从验证码 SVG（data:image/svg+xml;base64,...）的 <text> 节点中提取验证码数字。
+func extractCaptchaCode(imageData string) (string, error) {
+	encoded := strings.TrimSpace(imageData)
+	if idx := strings.Index(encoded, ","); idx >= 0 {
+		encoded = encoded[idx+1:]
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", fmt.Errorf("解码验证码图片失败: %w", err)
+	}
+	matches := captchaTextPattern.FindAllStringSubmatch(string(raw), -1)
+	var b strings.Builder
+	for _, match := range matches {
+		b.WriteString(strings.TrimSpace(match[1]))
+	}
+	code := strings.TrimSpace(b.String())
+	if code == "" {
+		return "", errors.New("无法从验证码 SVG 中提取验证码")
+	}
+	return code, nil
+}
+
+func loginApp(baseURL, tenantID, mobile, smsCode, clientType, deviceID string) (tokenSection, error) {
+	body := map[string]string{
+		"tenantId":   tenantID,
+		"mobile":     mobile,
+		"smsCode":    smsCode,
+		"clientType": clientType,
+		"deviceId":   deviceID,
+	}
+	data, err := doJSON(http.MethodPost, baseURL+"/app/api/v1/auth/mobile/login", body, "")
+	if err != nil {
+		return tokenSection{}, err
+	}
+	section, err := decodeAppLoginData(data)
+	if err != nil {
+		return tokenSection{}, err
+	}
+	section.Mobile = mobile
+	return section, nil
+}
+
+func loginWxMini(baseURL, tenantID, wxCode, deviceID string) (tokenSection, error) {
+	body := map[string]string{
+		"tenantId":   tenantID,
+		"code":       wxCode,
+		"clientType": "mini_program",
+		"deviceId":   deviceID,
+	}
+	data, err := doJSON(http.MethodPost, baseURL+"/app/api/v1/auth/wx-mini/login", body, "")
+	if err != nil {
+		return tokenSection{}, err
+	}
+	section, err := decodeAppLoginData(data)
+	if err != nil {
+		return tokenSection{}, err
+	}
+	return section, nil
+}
+
+// issueAppTokenByUserID 直接按 app_user_id 签发 App token：校验用户存在且状态为 active，
+// 写入一条 app_user_sessions 会话记录，并使用与登录接口相同的 JWT claims 与密钥签发。
+func issueAppTokenByUserID(cfg appconfig.Config, appUserID, explicitTenant, clientType, deviceID string) (tokenSection, error) {
+	dsn := firstNonEmpty(os.Getenv("DATABASE_DSN"), cfg.Database.DSN)
+	if dsn == "" {
+		return tokenSection{}, errors.New("使用 -app-user-id 需要数据库连接（config.yaml database.dsn 或环境变量 DATABASE_DSN）")
+	}
+	driver := strings.ToLower(strings.TrimSpace(cfg.Database.Driver))
+	if driver == "" {
+		driver = "mysql"
+	}
+	if driver != "mysql" {
+		return tokenSection{}, fmt.Errorf("暂不支持数据库驱动 %s，请使用 mysql", driver)
+	}
+	jwtSecret := firstNonEmpty(os.Getenv("JWT_SECRET"), cfg.Auth.JWTSecret)
+	if jwtSecret == "" {
+		return tokenSection{}, errors.New("缺少 auth.jwtSecret，无法签发 App token")
+	}
+	issuer := firstNonEmpty(cfg.Auth.Issuer, "yl-smy-gin")
+	expireSeconds := cfg.Auth.AccessExpireSeconds
+	if expireSeconds <= 0 {
+		expireSeconds = 7200
+	}
+
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return tokenSection{}, fmt.Errorf("打开数据库失败: %w", err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		return tokenSection{}, fmt.Errorf("连接数据库失败: %w", err)
+	}
+
+	query := `SELECT tenant_id, status FROM app_users WHERE id = ? AND is_delete = 0`
+	args := []any{appUserID}
+	if explicitTenant != "" {
+		query += ` AND tenant_id = ?`
+		args = append(args, explicitTenant)
+	}
+	var tenantID, status string
+	if err := db.QueryRowContext(ctx, query, args...).Scan(&tenantID, &status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if explicitTenant != "" {
+				return tokenSection{}, fmt.Errorf("app_user %s 不存在、已删除或不属于租户 %s", appUserID, explicitTenant)
+			}
+			return tokenSection{}, fmt.Errorf("app_user %s 不存在或已删除", appUserID)
+		}
+		return tokenSection{}, fmt.Errorf("查询 app_user 失败: %w", err)
+	}
+	if status != "active" {
+		return tokenSection{}, fmt.Errorf("app_user %s 状态为 %s，非 active 无法签发 token", appUserID, status)
+	}
+
+	sessionID, err := randomHexID()
+	if err != nil {
+		return tokenSection{}, err
+	}
+	now := time.Now()
+	expiresAt := now.Add(time.Duration(expireSeconds) * time.Second)
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO app_user_sessions (id, created_at, updated_at, deleted_at, is_delete, tenant_id, app_user_id, client_type, device_id, token_version, expires_at, revoked_at) VALUES (?, ?, ?, NULL, 0, ?, ?, ?, ?, 1, ?, NULL)`,
+		sessionID, now, now, tenantID, appUserID, clientType, deviceID, expiresAt,
+	); err != nil {
+		return tokenSection{}, fmt.Errorf("创建 App 会话失败: %w", err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss":         issuer + "-app",
+		"aud":         "app-api",
+		"accountType": "app",
+		"sub":         appUserID,
+		"iat":         now.Unix(),
+		"exp":         expiresAt.Unix(),
+		"sid":         sessionID,
+		"ver":         1,
+		"tenantId":    tenantID,
+	}
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(jwtSecret))
+	if err != nil {
+		return tokenSection{}, fmt.Errorf("签发 App token 失败: %w", err)
+	}
+	return tokenSection{
+		OK:          true,
+		AccessToken: token,
+		SessionID:   sessionID,
+		TenantID:    tenantID,
+		AppUserID:   appUserID,
+	}, nil
+}
+
+func randomHexID() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("生成会话 ID 失败: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func decodeAppLoginData(data json.RawMessage) (tokenSection, error) {
+	var res struct {
+		AccessToken string          `json:"accessToken"`
+		SessionID   string          `json:"sessionId"`
+		TenantID    string          `json:"tenantId"`
+		User        json.RawMessage `json:"user"`
+		Profile     json.RawMessage `json:"profile"`
+	}
+	if err := json.Unmarshal(data, &res); err != nil {
+		return tokenSection{}, fmt.Errorf("解析 App 登录响应失败: %w", err)
+	}
+	if res.AccessToken == "" {
+		return tokenSection{}, errors.New("App 登录响应中缺少 accessToken")
+	}
+	section := tokenSection{
+		OK:          true,
+		AccessToken: res.AccessToken,
+		SessionID:   res.SessionID,
+		TenantID:    res.TenantID,
+	}
+	if len(res.User) > 0 {
+		var user any
+		if err := json.Unmarshal(res.User, &user); err == nil {
+			section.User = user
+		}
+	}
+	if len(res.Profile) > 0 {
+		var profile any
+		if err := json.Unmarshal(res.Profile, &profile); err == nil {
+			section.Profile = profile
+		}
+	}
+	return section, nil
+}
+
+// lookupPlatformMobile 从 PC token 解析用户 ID，再查询平台用户详情中的手机号；失败时返回空串。
+func lookupPlatformMobile(baseURL, token string) string {
+	userID := jwtSubject(token)
+	if userID == "" {
+		return ""
+	}
+	data, err := doJSON(http.MethodGet, baseURL+"/api/v1/users/detail?id="+url.QueryEscape(userID), nil, token)
+	if err != nil {
+		return ""
+	}
+	var body struct {
+		User struct {
+			Mobile string `json:"mobile"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(body.User.Mobile)
+}
+
+func jwtSubject(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Subject string `json:"sub"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(claims.Subject)
+}
+
+func doJSON(method, fullURL string, body any, bearer string) (json.RawMessage, error) {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, fullURL, reader)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求 %s 失败: %w", fullURL, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	var envelope struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		return nil, fmt.Errorf("响应格式异常: %s", strings.TrimSpace(string(raw)))
+	}
+	if resp.StatusCode != http.StatusOK || envelope.Code != 200 {
+		message := strings.TrimSpace(envelope.Message)
+		if message == "" {
+			message = strings.TrimSpace(string(raw))
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, message)
+	}
+	return envelope.Data, nil
+}
+
+```
+
 ## 密码生成代码
 
 ```ts
