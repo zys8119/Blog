@@ -2,6 +2,12 @@
 
 个人爱好，知识积累，点滴成石
 
+## smy 打包gcc 
+
+```sh
+orb run -m ubuntu sh -c 'cd yl_smy_gin && CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CC=x86_64-linux-gnu-gcc mac go build -o smy .'
+```
+
 ## smy 获取token
 
 ```go
